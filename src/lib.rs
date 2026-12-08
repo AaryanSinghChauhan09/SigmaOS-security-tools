@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-security-tools — host security posture audit.
 //!
 //! SUID/SGID inventory, world-writable scan, sensitive-file
