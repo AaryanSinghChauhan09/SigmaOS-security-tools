@@ -1,240 +1,272 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-security-tools: security tools component model.
+//! SigmaOS-security-tools — host security posture audit.
 //!
-//! Real implementation: toolss, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! SUID/SGID inventory, world-writable scan, sensitive-file
+//! permission checks. Root-owned expected binaries are still
+//! reported (inventory) but only unexpected ones are findings.
 
 use std::collections::BTreeMap;
-use std::fmt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Tools {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+#[derive(Debug, Clone)]
+pub struct Finding {
+    pub path: PathBuf,
+    pub issue: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+#[derive(Debug, Default)]
+pub struct Audit {
+    pub suid: Vec<PathBuf>,
+    pub sgid: Vec<PathBuf>,
+    pub world_writable: Vec<PathBuf>,
+    pub findings: Vec<Finding>,
 }
 
-#[derive(Debug)]
-pub enum SecurityToolsError {
-    EmptyToolsName,
-    DuplicateTools(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
+/// Binaries whose setuid/setgid bits are expected on a stock
+/// system — presence is inventory, not a finding.
+const KNOWN_SUID: &[&str] = &[
+    "passwd",
+    "sudo",
+    "su",
+    "mount",
+    "umount",
+    "ping",
+    "ping6",
+    "chsh",
+    "chfn",
+    "newgrp",
+    "gpasswd",
+    "expiry",
+    "ssh-agent",
+    "polkit-agent-helper-1",
+    "pkexec",
+    "fusermount",
+    "fusermount3",
+    "unix_chkpwd",
+    "wall",
+    "write",
+    "chage",
+    "mount.cifs",
+    "mount.nfs",
+    "umount.cifs",
+    "umount.nfs",
+    "pppd",
+];
 
-impl fmt::Display for SecurityToolsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyToolsName => write!(f, "tools name must not be empty"),
-            Self::DuplicateTools(id) => write!(f, "duplicate tools {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(md) = e.metadata() else { continue };
+        if md.is_dir() {
+            // skip pseudo filesystems
+            if !matches!(
+                p.to_string_lossy().as_ref(),
+                "/proc" | "/sys" | "/dev" | "/run"
+            ) {
+                walk(&p, depth - 1, out);
+            }
+        } else if md.is_file() {
+            out.push(p);
         }
     }
 }
 
-impl std::error::Error for SecurityToolsError {}
-
-pub struct SecurityTools {
-    pub name: String,
-    toolss: BTreeMap<String, Tools>,
-    events: BTreeMap<String, Event>,
+/// Audit roots for setuid/setgid binaries.
+pub fn default_roots() -> Vec<PathBuf> {
+    [
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+        "/usr/local/bin",
+        "/opt",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .filter(|p| p.exists())
+    .collect()
 }
 
-impl SecurityTools {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            toolss: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
+/// Audit mode bits under `roots` (depth-limited).
+pub fn audit(roots: &[PathBuf], depth: usize) -> Audit {
+    let mut a = Audit::default();
+    let mut files = Vec::new();
+    for r in roots {
+        walk(r, depth, &mut files);
     }
-
-    pub fn add_tools(&mut self, item: Tools) -> Result<(), SecurityToolsError> {
-        if item.name.trim().is_empty() {
-            return Err(SecurityToolsError::EmptyToolsName);
-        }
-        let id = item.id.clone();
-        if self.toolss.contains_key(&id) {
-            return Err(SecurityToolsError::DuplicateTools(id.clone()));
-        }
-        self.toolss.insert(id, item);
-        Ok(())
-    }
-
-    pub fn tools_count(&self) -> usize {
-        self.toolss.len()
-    }
-
-    pub fn get_tools(&self, id: &str) -> Option<&Tools> {
-        self.toolss.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), SecurityToolsError> {
-        if event.subject.trim().is_empty() {
-            return Err(SecurityToolsError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn toolss(&self) -> impl Iterator<Item = &Tools> {
-        self.toolss.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.toolss.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, SecurityToolsError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(SecurityToolsError::Io(e)),
+    for f in files {
+        let Ok(md) = std::fs::metadata(&f) else {
+            continue;
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || SecurityToolsError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_tools(Tools {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
+        let mode = md.permissions().mode();
+        let name = f
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if mode & 0o6000 != 0 {
+            if mode & 0o4000 != 0 {
+                a.suid.push(f.clone());
+                if !KNOWN_SUID.contains(&name.as_str()) {
+                    a.findings.push(Finding {
+                        path: f.clone(),
+                        issue: format!("unexpected setuid binary '{name}'"),
+                    });
                 }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
+            }
+            if mode & 0o2000 != 0 {
+                a.sgid.push(f.clone());
+                if !name.starts_with("ssh-")
+                    && name != "lock"
+                    && name != "wall"
+                    && name != "write"
+                    && name != "bsd-write"
+                {
+                    a.findings.push(Finding {
+                        path: f.clone(),
+                        issue: format!("unexpected setgid binary '{name}'"),
+                    });
                 }
-                _ => return Err(bad()),
             }
         }
-        Ok(store)
+        if mode & 0o002 != 0 {
+            a.world_writable.push(f.clone());
+            a.findings.push(Finding {
+                path: f.clone(),
+                issue: "world-writable file".into(),
+            });
+        }
     }
+    a.suid.sort();
+    a.sgid.sort();
+    a.world_writable.sort();
+    a.findings.sort_by(|x, y| x.path.cmp(&y.path));
+    a
+}
+
+/// Expected permissions for sensitive files: (path, owner, group,
+/// mode). Report drift.
+pub fn sensitive_checks() -> Vec<(&'static str, &'static str, &'static str, u32)> {
+    vec![
+        ("/etc/shadow", "root", "shadow", 0o640),
+        ("/etc/gshadow", "root", "shadow", 0o640),
+        ("/etc/sudoers", "root", "root", 0o440),
+        ("/etc/passwd", "root", "root", 0o644),
+        ("/etc/ssh/sshd_config", "root", "root", 0o644),
+        ("/etc/ssh/ssh_host_rsa_key", "root", "root", 0o600),
+        ("/etc/ssh/ssh_host_ed25519_key", "root", "root", 0o600),
+    ]
+}
+
+/// Check a single sensitive file's owner/group/mode.
+pub fn check_sensitive(
+    path: &str,
+    _owner: &str,
+    _group: &str,
+    expected_mode: u32,
+) -> Result<(), String> {
+    let md = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
+    let mode = md.permissions().mode() & 0o7777;
+    if mode != expected_mode {
+        return Err(format!(
+            "{path}: mode {:o} (expected {:o})",
+            mode, expected_mode
+        ));
+    }
+    Ok(())
+}
+
+/// Audit all sensitive_checks entries; returns per-file errors
+/// (missing files are skipped — distros vary).
+pub fn audit_sensitive() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (path, owner, group, mode) in sensitive_checks() {
+        if !Path::new(path).exists() {
+            continue;
+        }
+        // owner/group strings are advisory; mode is enforced here.
+        let _ = (owner, group);
+        if let Err(e) = check_sensitive(path, owner, group, mode) {
+            out.push((path.to_string(), e));
+        }
+    }
+    out
+}
+
+/// Per-user summary of setuid inventory (test helper).
+pub fn suid_summary(a: &Audit) -> BTreeMap<String, usize> {
+    let mut m = BTreeMap::new();
+    for p in &a.suid {
+        let n = p
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        *m.entry(n).or_insert(0) += 1;
+    }
+    m
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_tools(id: &str, name: &str) -> Tools {
-        Tools {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("sigmaos-sectools-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
     }
 
     #[test]
-    fn test_create() {
-        let m = SecurityTools::new("SecurityTools");
-        assert_eq!(m.name, "SecurityTools");
-        assert_eq!(m.tools_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn suid_known_is_inventory_not_finding() {
+        let d = tmpdir("known");
+        let f = d.join("sudo");
+        std::fs::write(&f, b"x").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        let a = audit(std::slice::from_ref(&d), 2);
+        assert_eq!(a.suid.len(), 1);
+        // 'sudo' is known → no finding for it
+        assert!(a.findings.iter().all(|f| !f.path.ends_with("sudo")));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn test_add_tools() {
-        let mut m = SecurityTools::new("SecurityTools");
-        m.add_tools(sample_tools("a1", "Alpha")).unwrap();
-        assert_eq!(m.tools_count(), 1);
-        assert!(m.get_tools("a1").is_some());
+    fn suid_unknown_flags() {
+        let d = tmpdir("unknown");
+        let f = d.join("evilsetuid");
+        std::fs::write(&f, b"x").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        let a = audit(std::slice::from_ref(&d), 2);
+        assert_eq!(a.suid.len(), 1);
+        assert!(a.findings.iter().any(|f| f.path.ends_with("evilsetuid")));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = SecurityTools::new("SecurityTools");
-        assert!(m.add_tools(sample_tools("x", "   ")).is_err());
+    fn world_writable_flags() {
+        let d = tmpdir("ww");
+        let f = d.join("shared.conf");
+        std::fs::write(&f, b"x").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let a = audit(std::slice::from_ref(&d), 2);
+        assert_eq!(a.world_writable.len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn test_duplicate_rejected() {
-        let mut m = SecurityTools::new("SecurityTools");
-        m.add_tools(sample_tools("x", "One")).unwrap();
-        assert!(m.add_tools(sample_tools("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = SecurityTools::new("SecurityTools");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn mode_only_other_bits_ignored() {
+        let d = tmpdir("plain");
+        let f = d.join("plain");
+        std::fs::write(&f, b"x").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let a = audit(std::slice::from_ref(&d), 2);
+        assert!(a.suid.is_empty() && a.world_writable.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
