@@ -1,6 +1,6 @@
 ---
 name: sigmaos-security-tools-maintenance
-description: Maintain SigmaOS-security-tools (system): Security tools component for SigmaOS
+description: "Maintain SigmaOS-security-tools (system): Security tools component for SigmaOS"
 ---
 
 # SigmaOS-security-tools Maintenance & Parity Skill
