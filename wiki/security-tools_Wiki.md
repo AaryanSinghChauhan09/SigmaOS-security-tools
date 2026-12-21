@@ -1,6 +1,6 @@
 # SigmaOS-security-tools Component Wiki
 
-Security tools component for SigmaOS
+host security posture audit
 
 ## Component contract
 
