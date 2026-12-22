@@ -4,7 +4,7 @@ host security posture audit
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-security-tools`
 - **Depends on:** SigmaOS-system
 - **Maturity:** Implemented
 - **Language:** rust
