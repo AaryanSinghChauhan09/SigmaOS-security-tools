@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** Security tools component for SigmaOS
+- **Description:** host security posture audit
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-security-tools` · Version `0.1.0` · Kind `security_core` · Category `Security`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No

@@ -1,6 +1,6 @@
 # SigmaOS-security-tools
 
-- **Description:** Security tools component for SigmaOS
+- **Description:** host security posture audit
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~333 non-empty LOC
 - **Tests:** `tests/` present
